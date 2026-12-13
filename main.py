@@ -14,6 +14,9 @@ SITE_URLS = {
     'y': 'https://www.youtube.com/watch?v=',
     'd': 'https://www.dailymotion.com/video/',
 }
+# original: オリジナル音声を優先（英語動画は英語、日本語動画は日本語）
+# en / ja など: 指定言語を優先し、なければ best にフォールバック
+DEFAULT_AUDIO_LANG = 'original'
 
 
 class VideoDownloader:
@@ -88,11 +91,40 @@ class VideoDownloader:
             return False
 
 
-def get_download_options(format_type: str) -> Dict:
+def _audio_format_selector(audio_lang: str) -> str:
+    """音声言語の format セレクタを組み立てる"""
+    if audio_lang == 'original':
+        # オリジナル → 英語 → 日本語 → best（自動吹き替えで英語が潰れるのを防ぐ）
+        return (
+            'bestaudio*[format_note*=original]/'
+            'bestaudio*[language^=en]/'
+            'bestaudio*[language=ja]/'
+            'bestaudio/best'
+        )
+    return f'bestaudio*[language^={audio_lang}]/bestaudio/best'
+
+
+def _video_format_selector(audio_lang: str) -> str:
+    """映像+音声の format セレクタを組み立てる"""
+    if audio_lang == 'original':
+        return (
+            'bestvideo*+bestaudio*[format_note*=original]/'
+            'bestvideo*+bestaudio*[language^=en]/'
+            'bestvideo*+bestaudio*[language=ja]/'
+            'best'
+        )
+    return (
+        f'bestvideo*+bestaudio*[language^={audio_lang}]/'
+        f'best[language^={audio_lang}]/best'
+    )
+
+
+def get_download_options(format_type: str, audio_lang: str = DEFAULT_AUDIO_LANG) -> Dict:
     """ダウンロードオプションを取得
     
     Args:
         format_type: 'mp3' または 'mp4'
+        audio_lang: 音声言語 ('original', 'en', 'ja' など)
         
     Returns:
         Dict: yt-dlpのダウンロードオプション
@@ -100,12 +132,24 @@ def get_download_options(format_type: str) -> Dict:
     Raises:
         ValueError: サポートされていないフォーマットの場合
     """
-    base_opts = {'outtmpl': '%(title)s.%(ext)s'}
+    base_opts = {
+        'outtmpl': '%(title)s.%(ext)s',
+        # yt-dlp 2026.08.19+ の default clients (visionos 等)。android_vr は SABR で 403 になる
+        'extractor_args': {
+            'youtube': {
+                'player_client': ['default'],
+            },
+        },
+        'remote_components': ['ejs:github'],
+        'retries': 10,
+        'fragment_retries': 10,
+        'extractor_retries': 3,
+    }
     
     if format_type == 'mp3':
         return {
             **base_opts,
-            'format': 'bestaudio*[language=ja]/bestaudio[lang=ja]/bestaudio/best',
+            'format': _audio_format_selector(audio_lang),
             'postprocessors': [{
                 'key': 'FFmpegExtractAudio',
                 'preferredcodec': 'mp3',
@@ -115,7 +159,7 @@ def get_download_options(format_type: str) -> Dict:
     elif format_type == 'mp4':
         return {
             **base_opts,
-            'format': 'bestvideo*+bestaudio*[language=ja]/best[language=ja]/best'
+            'format': _video_format_selector(audio_lang),
         }
     else:
         raise ValueError(f'Unsupported format: {format_type}')
@@ -148,6 +192,14 @@ def parse_arguments():
                         help='Platform: y for YouTube, d for Dailymotion')
     parser.add_argument('-f', '--format', choices=['mp3', 'mp4'], default='mp3',
                         help='Download format (mp3 or mp4)')
+    parser.add_argument(
+        '-l', '--lang',
+        default=DEFAULT_AUDIO_LANG,
+        help=(
+            'Preferred audio language: original (default), en, ja, etc. '
+            'original keeps English videos in English'
+        ),
+    )
     parser.add_argument('-d', '--download-dir', type=Path,
                         help='Download directory (default: ~/Desktop/downloaded)')
     return parser.parse_args()
@@ -158,7 +210,7 @@ def main():
     args = parse_arguments()
 
     try:
-        dl_opts = get_download_options(args.format)
+        dl_opts = get_download_options(args.format, args.lang)
         link_with_key = build_link(args.site, args.video_key)
         download_dir = args.download_dir or DEFAULT_DOWNLOAD_DIR
         
